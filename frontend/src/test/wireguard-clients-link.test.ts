@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 
 import { genWireguardConfigs, genWireguardLinks } from '@/lib/xray/inbound-link';
+import { formValuesToWirePayload, rawOutboundToFormValues } from '@/lib/xray/outbound-form-adapter';
+import { parseWireguardLink } from '@/lib/xray/outbound-link-parser';
 import { InboundSchema } from '@/schemas/api/inbound';
 
 // Multi-client WireGuard renders one link/config per entry in settings.clients
@@ -86,5 +88,33 @@ describe('wireguard multi-client link/config fan-out', () => {
     const links = out.split('\r\n').filter(Boolean);
     expect(links).toHaveLength(1);
     expect(links[0]).toContain('address=10.0.0.9%2F32');
+  });
+});
+
+describe('wireguard finalmask', () => {
+  it('puts the inbound finalmask into the link as fm', () => {
+    const base = wgInbound();
+    const mask = { tcp: [], udp: [{ type: 'salamander', settings: { password: 'pw' } }] };
+    const inbound = InboundSchema.parse({
+      ...base,
+      streamSettings: { network: 'tcp', security: 'none', tcpSettings: {}, finalmask: mask },
+    });
+    const link = genWireguardLinks({ inbound, remark: 'wg', fallbackHostname: 'h.example' }).split(
+      '\r\n',
+    )[0];
+    expect(JSON.parse(new URL(link).searchParams.get('fm') ?? '')).toEqual(mask);
+  });
+
+  it('keeps the finalmask when the link is imported as an outbound', () => {
+    const mask = { udp: [{ type: 'salamander', settings: { password: 'pw' } }] };
+    const inbound = InboundSchema.parse({
+      ...wgInbound(),
+      streamSettings: { network: 'tcp', security: 'none', tcpSettings: {}, finalmask: mask },
+    });
+    const link = genWireguardLinks({ inbound, remark: 'wg', fallbackHostname: 'h.example' }).split(
+      '\r\n',
+    )[0];
+    const saved = formValuesToWirePayload(rawOutboundToFormValues(parseWireguardLink(link)!));
+    expect(saved.streamSettings).toEqual({ finalmask: mask });
   });
 });

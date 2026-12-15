@@ -30,7 +30,7 @@ COPY --from=frontend /src/internal/web/dist ./internal/web/dist
 
 ENV CGO_ENABLED=1
 ENV CGO_CFLAGS="-D_LARGEFILE64_SOURCE"
-RUN go build -ldflags "-w -s" -o build/x-ui main.go
+RUN go build -ldflags "-w -s" -o build/x-ui .
 RUN BUNDLE_EXTRA_GEODATA="${BUNDLE_EXTRA_GEODATA}" ./DockerInit.sh "$TARGETARCH" "$TARGETVARIANT"
 RUN upx --best --lzma build/x-ui build/bin/xray* build/bin/mtg* || true
 

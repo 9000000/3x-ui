@@ -291,7 +291,7 @@ export default function WarpModal({
         interval: methods.getValues('updateInterval'),
       });
       if (msg?.success) {
-        messageApi.success(t('pages.setting.toasts.saveSuccess', 'Settings saved successfully'));
+        messageApi.success(t('pages.settings.toasts.modifySettings'));
       }
     } finally {
       setLoading(false);
@@ -504,7 +504,7 @@ export default function WarpModal({
                 <Button
                   loading={loading}
                   type="primary"
-                  className="ml-8"
+                  className="ms-8"
                   icon={<SyncOutlined aria-hidden />}
                   onClick={changeIp}
                 >
@@ -565,7 +565,7 @@ export default function WarpModal({
                         type="primary"
                         danger
                         loading={loading}
-                        className="ml-8"
+                        className="ms-8"
                         onClick={resetOutbound}
                       >
                         {t('reset')}
@@ -577,7 +577,7 @@ export default function WarpModal({
                       <Button
                         type="primary"
                         loading={loading}
-                        className="ml-8"
+                        className="ms-8"
                         icon={<PlusOutlined aria-hidden />}
                         onClick={addOutbound}
                       >

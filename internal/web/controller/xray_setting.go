@@ -8,8 +8,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mhsanaei/3x-ui/v3/internal/openvpn"
 	piaprotocol "github.com/mhsanaei/3x-ui/v3/internal/pia"
 	"github.com/mhsanaei/3x-ui/v3/internal/util/common"
+	"github.com/mhsanaei/3x-ui/v3/internal/util/json_util"
 	"github.com/mhsanaei/3x-ui/v3/internal/web/service"
 	"github.com/mhsanaei/3x-ui/v3/internal/web/service/integration"
 	"github.com/mhsanaei/3x-ui/v3/internal/web/service/outbound"
@@ -27,14 +29,15 @@ type XraySettingController struct {
 	XrayService                 service.XrayService
 	WarpService                 integration.WarpService
 	NordService                 integration.NordService
-	PiaService                  integration.PiaService
+	PiaService                  *integration.PiaService
 	OutboundSubscriptionService service.OutboundSubscriptionService
 	GeodataService              service.GeodataService
 }
 
 // NewXraySettingController creates a new XraySettingController and initializes its routes.
 func NewXraySettingController(g *gin.RouterGroup) *XraySettingController {
-	a := &XraySettingController{PiaService: *integration.NewPiaService()}
+	a := &XraySettingController{PiaService: integration.NewPiaService()}
+	a.OutboundService.OpenVPN = a.XrayService.OpenVPNManager()
 	a.initRouter(g)
 	return a
 }
@@ -45,6 +48,7 @@ func (a *XraySettingController) initRouter(g *gin.RouterGroup) {
 	g.GET("/getDefaultJsonConfig", a.getDefaultXrayConfig)
 	g.GET("/getOutboundsTraffic", a.getOutboundsTraffic)
 	g.GET("/getXrayResult", a.getXrayResult)
+	g.GET("/openvpnStatus", a.getOpenVPNStatus)
 
 	g.POST("/", a.getXraySetting)
 	g.POST("/warp/:action", a.warp)
@@ -54,6 +58,7 @@ func (a *XraySettingController) initRouter(g *gin.RouterGroup) {
 	g.POST("/resetOutboundsTraffic", a.resetOutboundsTraffic)
 	g.POST("/testOutbound", a.testOutbound)
 	g.POST("/testOutbounds", a.testOutbounds)
+	g.POST("/reconnectOpenVPN", a.reconnectOpenVPN)
 	g.POST("/balancerStatus", a.balancerStatus)
 	g.POST("/balancerOverride", a.balancerOverride)
 	g.POST("/routeTest", a.routeTest)
@@ -115,6 +120,8 @@ func (a *XraySettingController) getXraySetting(c *gin.Context) {
 		"xraySetting":       json.RawMessage(xraySetting),
 		"inboundTags":       json.RawMessage(inboundTags),
 		"clientReverseTags": json.RawMessage(clientReverseTags),
+		"openvpnEnabled":    openvpn.ExperimentalEnabled(),
+		"openvpnStatuses":   a.XrayService.OpenVPNManager().Statuses(),
 		"outboundTestUrl":   outboundTestUrl,
 		"geodataSources":    service.StandardGeodataSources(),
 	}
@@ -135,6 +142,15 @@ func (a *XraySettingController) getXraySetting(c *gin.Context) {
 		return
 	}
 	jsonObj(c, string(result), nil)
+}
+
+func (a *XraySettingController) reconnectOpenVPN(c *gin.Context) {
+	err := a.XrayService.OpenVPNManager().Reconnect(c.PostForm("tag"))
+	jsonMsg(c, I18nWeb(c, "pages.xray.openvpnReconnect"), err)
+}
+
+func (a *XraySettingController) getOpenVPNStatus(c *gin.Context) {
+	jsonObj(c, a.XrayService.OpenVPNManager().Statuses(), nil)
 }
 
 // updateSetting updates the Xray configuration settings and applies them to
@@ -258,7 +274,16 @@ func (a *XraySettingController) pia(c *gin.Context) {
 	case "servers":
 		resp, err = a.PiaService.GetServers(c.PostForm("countryCode"))
 	case "reg":
-		resp, err = a.PiaService.Login(c.PostForm("username"), c.PostForm("password"))
+		var req struct {
+			Username  string `form:"username" json:"username"`
+			Password  string `form:"password" json:"password"`
+			AutoRenew bool   `form:"autoRenew" json:"autoRenew"`
+		}
+		if err = c.ShouldBind(&req); err == nil {
+			resp, err = a.PiaService.Login(req.Username, req.Password, req.AutoRenew)
+		}
+	case "disableRenewal":
+		resp, err = a.PiaService.DisableRenewal()
 	case "data":
 		resp, err = a.PiaService.GetPiaData()
 	case "del":
@@ -324,7 +349,7 @@ func (a *XraySettingController) testOutbound(c *gin.Context) {
 		return
 	}
 
-	result, err := a.OutboundService.TestOutbound(outboundJSON, testURL, allOutboundsJSON, mode)
+	result, err := a.OutboundService.TestOutbound(outboundJSON, testURL, allOutboundsJSON, mode, a.panelDNS())
 	if err != nil {
 		jsonMsg(c, I18nWeb(c, "somethingWentWrong"), err)
 		return
@@ -357,13 +382,29 @@ func (a *XraySettingController) testOutbounds(c *gin.Context) {
 		return
 	}
 
-	results, err := a.OutboundService.TestOutbounds(outboundsJSON, testURL, allOutboundsJSON, mode)
+	results, err := a.OutboundService.TestOutbounds(outboundsJSON, testURL, allOutboundsJSON, mode, a.panelDNS())
 	if err != nil {
 		jsonMsg(c, I18nWeb(c, "somethingWentWrong"), err)
 		return
 	}
 
 	jsonObj(c, results, nil)
+}
+
+// panelDNS is the stored template's dns section; the outbound test resolves with it, as the
+// running core does, or a name only the panel's resolvers know fails the test (#7131).
+func (a *XraySettingController) panelDNS() json_util.RawMessage {
+	template, err := a.SettingService.GetXrayConfigTemplate()
+	if err != nil {
+		return nil
+	}
+	var cfg struct {
+		DNS json_util.RawMessage `json:"dns"`
+	}
+	if json.Unmarshal([]byte(template), &cfg) != nil {
+		return nil
+	}
+	return cfg.DNS
 }
 
 // balancerStatus reports the live state (override + strategy picks) of the

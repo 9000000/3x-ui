@@ -18,14 +18,6 @@
   font-weight: 500;
 }
 
-.info-large-tag {
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  display: inline-block;
-}
-
 .info-list {
   margin: 0;
   padding: 0;
@@ -78,7 +70,7 @@
   white-space: normal;
   word-break: break-all;
   display: inline-block;
-  margin-right: 0;
+  margin-inline-end: 0;
 }
 
 .value-block {
@@ -198,4 +190,8 @@
 .link-panel-anchor:hover {
   background: color-mix(in srgb, var(--ant-color-primary) 12%, transparent);
   text-decoration-color: var(--ant-color-primary);
+}
+
+.inbound-info-tabs .ant-tabs-tab.ant-tabs-tab-active .ant-tabs-tab-btn {
+  color: var(--ant-color-text);
 }

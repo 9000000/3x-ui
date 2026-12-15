@@ -2,6 +2,7 @@ package xray
 
 import (
 	"context"
+	"errors"
 	"net"
 	"strings"
 	"testing"
@@ -19,6 +20,7 @@ type fakeStatsServer struct {
 	rounds [][]*statsService.Stat
 	calls  map[string]int
 	fail   map[string]error
+	failOn map[string]int
 }
 
 // QueryStats answers each pattern from its own round counter and, like the core, matches
@@ -29,6 +31,9 @@ func (f *fakeStatsServer) QueryStats(_ context.Context, req *statsService.QueryS
 	}
 	round := f.calls[req.Pattern]
 	f.calls[req.Pattern]++
+	if failedRound, ok := f.failOn[req.Pattern]; ok && round == failedRound {
+		return nil, status.Error(codes.Unavailable, "one traffic family was unavailable")
+	}
 	if round >= len(f.rounds) {
 		round = len(f.rounds) - 1
 	}
@@ -236,4 +241,105 @@ func TestGetTrafficCountsClientsPastAnOversizedOutboundFamily(t *testing.T) {
 			t.Fatalf("%s: alice = %+v, want 300 bytes up", name, alice)
 		}
 	}
+}
+
+func TestGetCompleteTrafficRetriesAPartialSampleWithoutLosingDeltas(t *testing.T) {
+	const inbound = "inbound>>>source>>>traffic>>>uplink"
+	const client = "user>>>alice>>>traffic>>>uplink"
+	api := startFakeStatsServer(t, &fakeStatsServer{
+		rounds: [][]*statsService.Stat{
+			{stat(inbound, 10), stat(client, 100)},
+			{stat(inbound, 20), stat(client, 150)},
+			{stat(inbound, 50), stat(client, 200)},
+		},
+		failOn: map[string]int{"inbound>>>": 1},
+	})
+	if _, _, err := api.GetTraffic(); err != nil {
+		t.Fatal(err)
+	}
+	tags, clients, err := api.GetCompleteTraffic(t.Context(), nil)
+	if err == nil || !strings.Contains(err.Error(), "inbound>>>:") || len(tags) != 0 || len(clients) != 0 {
+		t.Fatalf("partial sample = %v, %v, %v, want a failed inbound family", tags, clients, err)
+	}
+	coreChanged := errors.New("core changed")
+	if _, _, err := api.GetCompleteTraffic(t.Context(), func(context.Context) error { return coreChanged }); !errors.Is(err, coreChanged) {
+		t.Fatalf("confirmation = %v, want the core change", err)
+	}
+	tags, clients, err = api.GetCompleteTraffic(t.Context(), nil)
+	if err != nil || len(tags) != 1 || tags[0].Tag != "source" || tags[0].Up != 40 {
+		t.Fatalf("retry inbound deltas = %v, %v, want 40 bytes on source", tags, err)
+	}
+	if len(clients) != 1 || clients[0].Email != "alice" || clients[0].Up != 100 {
+		t.Fatalf("retry client deltas = %v, want 100 bytes for alice", clients)
+	}
+}
+
+func TestGetTrafficWithCoverageDistinguishesPartialAndBaseline(t *testing.T) {
+	t.Run("untracked baseline pass is not complete until subsequent delta pass", func(t *testing.T) {
+		api := startFakeStats(t, [][]*statsService.Stat{
+			{stat("user>>>alice>>>traffic>>>uplink", 500), stat("inbound>>>in-1>>>traffic>>>uplink", 500)},
+			{stat("user>>>alice>>>traffic>>>uplink", 500), stat("inbound>>>in-1>>>traffic>>>uplink", 500)},
+		})
+		_, _, cov1, err := api.GetTrafficWithCoverage()
+		if err != nil || cov1.Users || cov1.Inbounds || cov1.Complete() {
+			t.Fatalf("baseline poll coverage = %+v, err=%v, want incomplete", cov1, err)
+		}
+		_, _, cov2, err := api.GetTrafficWithCoverage()
+		if err != nil || !cov2.Users || !cov2.Inbounds || !cov2.Complete() {
+			t.Fatalf("post-baseline poll coverage = %+v, err=%v, want complete", cov2, err)
+		}
+	})
+
+	t.Run("mixed baseline after failed user family stays incomplete until both families produce deltas", func(t *testing.T) {
+		api := startFakeStatsServer(t, &fakeStatsServer{
+			rounds: [][]*statsService.Stat{
+				{stat("user>>>alice>>>traffic>>>uplink", 100), stat("inbound>>>in-1>>>traffic>>>uplink", 100)},
+				{stat("user>>>alice>>>traffic>>>uplink", 200), stat("inbound>>>in-1>>>traffic>>>uplink", 200)},
+			},
+			failOn: map[string]int{"user>>>": 0},
+		})
+		_, _, cov1, err := api.GetTrafficWithCoverage()
+		if err != nil || cov1.Complete() {
+			t.Fatalf("round 1 coverage = %+v, err=%v, want incomplete", cov1, err)
+		}
+		// Round 2 baselines user>>> while inbound>>> produces deltas, so coverage is still incomplete.
+		_, _, cov2, err := api.GetTrafficWithCoverage()
+		if err != nil || cov2.Users || !cov2.Inbounds || cov2.Complete() {
+			t.Fatalf("round 2 coverage = %+v, err=%v, want Users=false Inbounds=true", cov2, err)
+		}
+		_, _, cov3, err := api.GetTrafficWithCoverage()
+		if err != nil || !cov3.Complete() {
+			t.Fatalf("round 3 coverage = %+v, err=%v, want complete", cov3, err)
+		}
+	})
+
+	t.Run("managed process distinguishes quiet complete, outbound-only failure, and missing local families", func(t *testing.T) {
+		cases := []struct {
+			name     string
+			fail     map[string]error
+			wantUser bool
+			wantInb  bool
+		}{
+			{"quiet complete", nil, true, true},
+			{"outbound-only failure", map[string]error{"outbound>>>": status.Error(codes.ResourceExhausted, "too large")}, true, true},
+			{"user failure", map[string]error{"user>>>": status.Error(codes.Unavailable, "down")}, false, true},
+			{"inbound failure", map[string]error{"inbound>>>": status.Error(codes.Unavailable, "down")}, true, false},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				api := startFakeStatsServer(t, &fakeStatsServer{
+					rounds: [][]*statsService.Stat{{}},
+					fail:   tc.fail,
+				})
+				api.ResetTrafficForManagedProcess()
+				_, _, cov, err := api.GetTrafficWithCoverage()
+				if err != nil {
+					t.Fatalf("GetTrafficWithCoverage: %v", err)
+				}
+				if cov.Users != tc.wantUser || cov.Inbounds != tc.wantInb || cov.Complete() != (tc.wantUser && tc.wantInb) {
+					t.Fatalf("coverage = %+v, want Users=%t Inbounds=%t", cov, tc.wantUser, tc.wantInb)
+				}
+			})
+		}
+	})
 }

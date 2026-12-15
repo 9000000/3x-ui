@@ -45,7 +45,7 @@ export class HttpUtil {
         typeof msg.obj === 'object' &&
         (msg.obj as { nodePending?: unknown }).nodePending === true
       ) {
-        getMessage().warning(i18next.t('pages.inbounds.toasts.savedNodeOfflineWillSync'));
+        getMessage().warning(i18next.t('pages.inbounds.toasts.savedNodeApplyPending'));
       }
       return;
     }
@@ -179,6 +179,33 @@ export class PromiseUtil {
     await new Promise<void>((resolve) => {
       setTimeout(resolve, timeout);
     });
+  }
+
+  // After the restart delay, polls a same-origin target until it answers below 500; false on
+  // timeout. connect-src 'self' blocks every other origin, so such a target gets the delay only.
+  static async waitForPanel(
+    url: string,
+    { delay = 5000, interval = 2000, timeout = 90_000 } = {},
+  ): Promise<boolean> {
+    await PromiseUtil.sleep(delay);
+    const target = new URL(url, window.location.href);
+    if (target.origin !== window.location.origin) return false;
+    const deadline = Date.now() + timeout;
+    while (Date.now() < deadline) {
+      try {
+        const res = await fetch(target, {
+          cache: 'no-store',
+          redirect: 'manual',
+          mode: 'same-origin',
+          signal: AbortSignal.timeout(Math.max(interval, 1000)),
+        });
+        if (res.type === 'opaqueredirect' || res.status < 500) return true;
+      } catch {
+        /* not listening yet */
+      }
+      await PromiseUtil.sleep(interval);
+    }
+    return false;
   }
 }
 
@@ -726,6 +753,16 @@ export class SizeFormatter {
   static speedFormat(bps: number | null | undefined): string {
     return SizeFormatter.sizeFormat(bps) + '/s';
   }
+
+  // Bytes per second shown as bits per second, SI (1000-based) prefixes like network tools.
+  static bitSpeedFormat(bytesPerSec: number | null | undefined): string {
+    if (bytesPerSec == null || !Number.isFinite(bytesPerSec) || bytesPerSec <= 0) return '0 bit/s';
+    const bits = bytesPerSec * 8;
+    const units = ['bit/s', 'Kbit/s', 'Mbit/s', 'Gbit/s', 'Tbit/s', 'Pbit/s'];
+    let exp = 0;
+    while (exp < units.length - 1 && bits >= 1000 ** (exp + 1)) exp++;
+    return (exp === 0 ? bits.toFixed(0) : (bits / 1000 ** exp).toFixed(2)) + ' ' + units[exp];
+  }
 }
 
 export class CPUFormatter {
@@ -735,6 +772,11 @@ export class CPUFormatter {
 
   static cpuCoreFormat(cores: number): string {
     return cores === 1 ? '1 Core' : cores + ' Cores';
+  }
+
+  static cpuSpecFormat(cores: number, threads: number, speedMhz: number): string {
+    const spec = `${CPUFormatter.cpuCoreFormat(cores)} / ${threads}T`;
+    return speedMhz > 0 ? `${spec} · ${CPUFormatter.cpuSpeedFormat(speedMhz)}` : spec;
   }
 }
 
@@ -873,10 +915,13 @@ export class ColorUtils {
   }
 }
 
+export type TextDirection = 'ltr' | 'rtl';
+
 export interface SupportedLanguage {
   name: string;
   value: string;
   icon: string;
+  direction?: TextDirection;
 }
 
 export type LanguageScope = 'panel' | 'subscription';
@@ -888,9 +933,9 @@ const languageCookieNames: Record<LanguageScope, string> = {
 
 export class LanguageManager {
   static readonly supportedLanguages: readonly SupportedLanguage[] = [
-    { name: 'العربية', value: 'ar-EG', icon: '🇪🇬' },
+    { name: 'العربية', value: 'ar-EG', icon: '🇪🇬', direction: 'rtl' },
     { name: 'English', value: 'en-US', icon: '🇺🇸' },
-    { name: 'فارسی', value: 'fa-IR', icon: '🇮🇷' },
+    { name: 'فارسی', value: 'fa-IR', icon: '🇮🇷', direction: 'rtl' },
     { name: '简体中文', value: 'zh-CN', icon: '🇨🇳' },
     { name: '繁體中文', value: 'zh-TW', icon: '🇹🇼' },
     { name: '日本語', value: 'ja-JP', icon: '🇯🇵' },
@@ -961,6 +1006,10 @@ export class LanguageManager {
     }
     CookieManager.setCookie(languageCookieNames[scope], language, 365);
     window.location.reload();
+  }
+
+  static getDirection(language: string): TextDirection {
+    return LanguageManager.supportedLanguages.find((l) => l.value === language)?.direction ?? 'ltr';
   }
 
   static isSupportLanguage(language: string): boolean {

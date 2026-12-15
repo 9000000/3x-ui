@@ -1,8 +1,10 @@
-import { readFileSync, readdirSync, statSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { join, resolve } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
+
+import { listFiles } from './list-files';
 
 /*
  * Guards the 14-locale translation set: every key in en-US must be
@@ -39,27 +41,22 @@ function flattenKeys(obj: Record<string, unknown>, prefix = ''): string[] {
   return keys;
 }
 
-function collectSources(dir: string, exts: string[], out: string[]): void {
-  for (const entry of readdirSync(dir)) {
-    if (['node_modules', 'dist', 'generated', '.git', '.local', 'storybook-static'].includes(entry))
-      continue;
-    const full = join(dir, entry);
-    if (statSync(full).isDirectory()) {
-      collectSources(full, exts, out);
-    } else if (exts.some((ext) => entry.endsWith(ext)) && resolve(full) !== selfPath) {
-      out.push(readFileSync(full, 'utf8'));
-    }
-  }
+const skippedDirs = ['node_modules', 'dist', 'generated', '.git', '.local', 'storybook-static'];
+
+function readSources(dir: string, extensions: string[]): string[] {
+  return listFiles(dir, { extensions, skipDir: (path) => skippedDirs.includes(basename(path)) })
+    .filter((file) => resolve(file) !== selfPath)
+    .map((file) => readFileSync(file, 'utf8'));
 }
 
 describe('i18n keys', () => {
   const enUS = JSON.parse(readFileSync(join(translationDir, 'en-US.json'), 'utf8'));
   const enKeys = flattenKeys(enUS);
 
-  const sources: string[] = [];
-  collectSources(join(repoRoot, 'frontend', 'src'), ['.ts', '.tsx'], sources);
-  collectSources(join(repoRoot, 'internal'), ['.go'], sources);
-  const blob = sources.join('\n');
+  const blob = [
+    ...readSources(join(repoRoot, 'frontend', 'src'), ['.ts', '.tsx']),
+    ...readSources(join(repoRoot, 'internal'), ['.go']),
+  ].join('\n');
 
   const tokens = new Set(blob.match(/[A-Za-z][A-Za-z0-9_.]*/g) ?? []);
 
@@ -82,14 +79,15 @@ describe('i18n keys', () => {
     );
   });
 
-  it('no literal t() key resolves to an object', () => {
-    const objectKeys = Array.from(
-      blob.matchAll(/\bt\(\s*(['"`])([\w.-]+)\1\s*[,)]/g),
-      (m) => m[2],
-    ).filter((key) => enKeys.some((leaf) => leaf.startsWith(`${key}.`)));
+  it('every literal t() key is an en-US string', () => {
+    const leaves = new Set(enKeys);
+    const literalKeys = new Set(
+      Array.from(blob.matchAll(/\bt\(\s*(['"`])([\w.-]+)\1\s*[,)]/g), (m) => m[2]),
+    );
+    const unresolved = [...literalKeys].filter((key) => !leaves.has(key));
     expect(
-      objectKeys,
-      `t() keys naming a group, rendered as "key '…' returned an object instead of string.":\n  ${objectKeys.join('\n  ')}`,
+      unresolved,
+      `t() keys that are not an en-US string (a missing key renders raw, a group renders "key '…' returned an object instead of string."):\n  ${unresolved.join('\n  ')}`,
     ).toEqual([]);
   });
 

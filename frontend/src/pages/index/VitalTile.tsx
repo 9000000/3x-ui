@@ -12,8 +12,8 @@ interface VitalTileProps {
   percent: number;
   statusColor: string;
   detail: string;
-  footLeft: string;
-  footRight: string;
+  footLeft: ReactNode;
+  footRight: ReactNode;
   data: number[];
   isMobile: boolean;
 }
@@ -59,11 +59,13 @@ export default function VitalTile({
         {available && <span className="ov-tile-unit">%</span>}
       </div>
 
-      <div className="ov-tile-detail">{available ? detail : '—'}</div>
+      <div className="ov-tile-detail">
+        <bdi>{available ? detail : '—'}</bdi>
+      </div>
 
       <div className="ov-tile-foot">
-        <span>{available ? footLeft : '—'}</span>
-        <span>{available ? footRight : '—'}</span>
+        <span dir="auto">{available ? footLeft : '—'}</span>
+        <span dir="auto">{available ? footRight : '—'}</span>
       </div>
 
       <div className="ov-tile-chart">

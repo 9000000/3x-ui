@@ -140,10 +140,17 @@ func caseVariants(s string) []string {
 // clientSearchCond builds the search predicate for the given needle variants
 // (lowered first) and returns its arguments.
 func clientSearchCond(variants []string) (string, []any) {
+	parts, args := clientTextSearch(variants, clientSearchCols)
+	parts = append(parts, "(COALESCE(c.tg_id, 0) <> 0 AND CAST(c.tg_id AS TEXT) LIKE ? ESCAPE '\\')")
+	args = append(args, "%"+escapeLikeLiteral(variants[0])+"%")
+	return "(" + strings.Join(parts, " OR ") + ")", args
+}
+
+func clientTextSearch(variants, columns []string) ([]string, []any) {
 	var parts []string
 	var args []any
 	like := func(v string) string { return "%" + escapeLikeLiteral(v) + "%" }
-	for _, col := range clientSearchCols {
+	for _, col := range columns {
 		parts = append(parts, "LOWER("+col+") LIKE ? ESCAPE '\\'")
 		args = append(args, like(variants[0]))
 		for _, v := range variants {
@@ -151,9 +158,7 @@ func clientSearchCond(variants []string) (string, []any) {
 			args = append(args, like(v))
 		}
 	}
-	parts = append(parts, "(COALESCE(c.tg_id, 0) <> 0 AND CAST(c.tg_id AS TEXT) LIKE ? ESCAPE '\\')")
-	args = append(args, like(variants[0]))
-	return "(" + strings.Join(parts, " OR ") + ")", args
+	return parts, args
 }
 
 // clientQuery builds the statements behind the clients page: a clients row
@@ -186,11 +191,7 @@ func newClientQuery(db *gorm.DB, nowMs, expireDiffMs, trafficDiffBytes int64) cl
 		usedExpr:         "(COALESCE(ct.up, 0) + COALESCE(ct.down, 0))",
 	}
 	freshSince := globalTrafficFreshSince(db.NowFunc())
-	var probe int64
-	err := db.Model(&model.ClientGlobalTraffic{}).
-		Where("updated_at >= ?", freshSince).
-		Limit(1).Count(&probe).Error
-	if err != nil || probe == 0 {
+	if !hasFreshGlobalTraffic(db, freshSince) {
 		return q
 	}
 	// A master still pushes cross-panel usage here, so the predicates have to

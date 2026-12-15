@@ -5,11 +5,16 @@
 package link
 
 import (
+	"bytes"
+	"compress/zlib"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"math"
+	"net"
 	"net/url"
 	"regexp"
 	"slices"
@@ -56,6 +61,7 @@ func ParseSubscriptionBody(body []byte) ([]Outbound, []string, error) {
 	var outbounds []Outbound
 	var identities []string
 	seen := map[string]int{}
+	inflateBudget := maxSubscriptionInflatedBytes
 
 	for _, ln := range lines {
 		if len(outbounds) >= MaxSubscriptionOutbounds {
@@ -65,7 +71,7 @@ func ParseSubscriptionBody(body []byte) ([]Outbound, []string, error) {
 		if ln == "" || strings.HasPrefix(ln, "#") {
 			continue
 		}
-		res, err := ParseLink(ln)
+		res, err := parseLink(ln, &inflateBudget)
 		if err != nil || res == nil {
 			// Ignore unparseable lines (comments, unsupported protocols, etc.)
 			continue
@@ -125,8 +131,16 @@ func splitLines(s string) []string {
 //   - ss:// (modern and legacy)
 //   - hysteria2:// (also hy2://)
 //   - wireguard:// (also wg://)
+//   - masque:// (v2rayNG form: WARP key in the userinfo, or a login in headers)
+//   - vpn:// (AmneziaWG: 3x-ui plain .conf or AmneziaVPN app key)
 func ParseLink(link string) (*ParseResult, error) {
-	res, err := parseLinkByScheme(strings.TrimSpace(link))
+	return parseLink(link, nil)
+}
+
+// parseLink draws inflated vpn:// bytes from inflateBudget when non-nil, so a whole
+// subscription stays bounded, not just each key.
+func parseLink(link string, inflateBudget *int) (*ParseResult, error) {
+	res, err := parseLinkByScheme(strings.TrimSpace(link), inflateBudget)
 	if err != nil {
 		return nil, err
 	}
@@ -162,7 +176,7 @@ func nestsWithin(v any, depth int) bool {
 	return true
 }
 
-func parseLinkByScheme(link string) (*ParseResult, error) {
+func parseLinkByScheme(link string, inflateBudget *int) (*ParseResult, error) {
 	switch {
 	case strings.HasPrefix(link, "vmess://"):
 		return parseVmess(link)
@@ -176,6 +190,10 @@ func parseLinkByScheme(link string) (*ParseResult, error) {
 		return parseHysteria2(link)
 	case strings.HasPrefix(link, "wireguard://"), strings.HasPrefix(link, "wg://"):
 		return parseWireguard(link)
+	case strings.HasPrefix(link, "masque://"):
+		return parseMasque(link)
+	case strings.HasPrefix(link, "vpn://"):
+		return parseAmneziaVPN(link, inflateBudget)
 	default:
 		return nil, fmt.Errorf("unsupported link scheme")
 	}
@@ -222,8 +240,11 @@ func parseVmess(link string) (*ParseResult, error) {
 
 	network := getString(j, "net", "tcp")
 	security := "none"
-	if tls, _ := j["tls"].(string); tls == "tls" {
-		security = "tls"
+	if tls, _ := j["tls"].(string); tls == "tls" || tls == "reality" {
+		security = tls
+	}
+	if security == "reality" && strings.TrimSpace(getString(j, "pbk", "")) == "" {
+		return nil, errors.New("vmess REALITY link missing public key")
 	}
 	stream := buildStream(network, security)
 
@@ -246,6 +267,8 @@ func parseVmess(link string) (*ParseResult, error) {
 		xh["host"] = getString(j, "host", "")
 		xh["path"] = getString(j, "path", "/")
 		if m := getString(j, "mode", ""); m != "" {
+			xh["mode"] = m
+		} else if m := getString(j, "type", ""); m == "auto" || m == "packet-up" || m == "stream-up" || m == "stream-one" {
 			xh["mode"] = m
 		}
 		for _, k := range vmessXhttpKeys {
@@ -286,7 +309,8 @@ func parseVmess(link string) (*ParseResult, error) {
 	}
 	applyFinalMask(stream, maskParams)
 
-	if security == "tls" {
+	switch security {
+	case "tls":
 		tls := stream["tlsSettings"].(map[string]any)
 		tls["serverName"] = getString(j, "sni", "")
 		tls["fingerprint"] = getString(j, "fp", "")
@@ -299,6 +323,14 @@ func parseVmess(link string) (*ParseResult, error) {
 		tls["verifyPeerCertByName"] = getString(j, "vcn", "")
 		tls["pinnedPeerCertSha256"] = getString(j, "pcs", "")
 		tls["cipherSuites"] = getString(j, "cs", "")
+	case "reality":
+		params := url.Values{}
+		for _, field := range []string{"sni", "fp", "pbk", "sid", "spx", "pqv"} {
+			if value, ok := j[field].(string); ok {
+				params.Set(field, value)
+			}
+		}
+		applySecurity(stream, params)
 	}
 
 	port := num(j["port"])
@@ -604,7 +636,11 @@ func parseHysteria2(link string) (*ParseResult, error) {
 	if u.Scheme != "hysteria2" && u.Scheme != "hy2" {
 		return nil, fmt.Errorf("not hysteria2")
 	}
+	// Userpass auth arrives as user:pass; apernet/hysteria parseURI joins the halves back.
 	auth := u.User.Username()
+	if password, ok := u.User.Password(); ok {
+		auth += ":" + password
+	}
 	host := u.Hostname()
 	port := defaultPort(u.Port(), 443)
 	params := u.Query()
@@ -657,7 +693,7 @@ func parseWireguard(link string) (*ParseResult, error) {
 	portStr := u.Port()
 	endpoint := host
 	if portStr != "" {
-		endpoint = host + ":" + portStr
+		endpoint = net.JoinHostPort(host, portStr)
 	}
 
 	addrRaw := firstParam(params, "address", "ip")
@@ -715,7 +751,179 @@ func parseWireguard(link string) (*ParseResult, error) {
 		"tag":      decodeHash(u.EscapedFragment()),
 		"settings": settings,
 	}
+	// The core dials the peer through streamSettings.finalmask (proxy/wireguard/client.go).
+	stream := map[string]any{}
+	applyFinalMask(stream, params)
+	if len(stream) > 0 {
+		ob["streamSettings"] = stream
+	}
 	return &ParseResult{Outbound: ob, Identity: identity}, nil
+}
+
+// --- amneziawg (vpn://) ---
+
+// maxAmneziaVPNPayload bounds the inflated AmneziaVPN key; a real one is a few KiB.
+const maxAmneziaVPNPayload = 1 << 20
+
+// maxSubscriptionInflatedBytes bounds the vpn:// bytes one subscription inflates: without it
+// 2000 links at the per-key cap would expand an 8 MiB body to 2 GB.
+const maxSubscriptionInflatedBytes = 8 << 20
+
+// parseAmneziaVPN reads a vpn:// link: 3x-ui writes base64url(.conf text), the AmneziaVPN
+// app base64url(qCompress(JSON)) with the .conf in containers[].awg.last_config.
+func parseAmneziaVPN(link string, inflateBudget *int) (*ParseResult, error) {
+	payload, err := base64DecodeFlexible(strings.TrimPrefix(link, "vpn://"))
+	if err != nil {
+		return nil, err
+	}
+	conf, description := payload, ""
+	if len(payload) > 6 && payload[4] == 0x78 {
+		if conf, description, err = amneziaVPNKeyConf([]byte(payload[4:]), inflateBudget); err != nil {
+			return nil, err
+		}
+	}
+	return amneziaWGOutboundFromConf(conf, description)
+}
+
+func amneziaVPNKeyConf(zlibData []byte, inflateBudget *int) (conf, description string, err error) {
+	limit := maxAmneziaVPNPayload
+	if inflateBudget != nil {
+		limit = min(limit, *inflateBudget)
+	}
+	zr, err := zlib.NewReader(bytes.NewReader(zlibData))
+	if err != nil {
+		return "", "", err
+	}
+	defer zr.Close()
+	raw, err := io.ReadAll(io.LimitReader(zr, int64(limit)+1))
+	if err != nil {
+		return "", "", err
+	}
+	if len(raw) > limit {
+		return "", "", fmt.Errorf("amneziavpn key exceeds the %d bytes left to inflate", limit)
+	}
+	if inflateBudget != nil {
+		*inflateBudget -= len(raw)
+	}
+	var key struct {
+		Description string `json:"description"`
+		Containers  []struct {
+			Awg *struct {
+				LastConfig string `json:"last_config"`
+			} `json:"awg"`
+		} `json:"containers"`
+	}
+	if err := json.Unmarshal(raw, &key); err != nil {
+		return "", "", err
+	}
+	for _, c := range key.Containers {
+		if c.Awg == nil || c.Awg.LastConfig == "" {
+			continue
+		}
+		var last struct {
+			Config string `json:"config"`
+		}
+		if err := json.Unmarshal([]byte(c.Awg.LastConfig), &last); err != nil {
+			return "", "", err
+		}
+		if last.Config != "" {
+			return last.Config, key.Description, nil
+		}
+	}
+	return "", "", fmt.Errorf("amneziavpn key has no amneziawg container")
+}
+
+// amneziaWGConfInts are the .conf keys the outbound stores as numbers.
+var amneziaWGConfInts = map[string]string{
+	"mtu": "mtu", "jc": "jc", "jmin": "jmin", "jmax": "jmax",
+	"s1": "s1", "s2": "s2", "s3": "s3", "s4": "s4",
+}
+
+var amneziaWGConfStrings = map[string]string{
+	"h1": "h1", "h2": "h2", "h3": "h3", "h4": "h4",
+	"i1": "i1", "i2": "i2", "i3": "i3", "i4": "i4", "i5": "i5",
+	"headerprotectionkey": "headerProtectionKey", "contentpaddingaddition": "contentPaddingAddition",
+	"rekeyaftertime": "rekeyAfterTime", "rekeytimeout": "rekeyTimeout", "rejectaftertime": "rejectAfterTime",
+	"keepalivetimeout": "keepaliveTimeout", "maxhandshakeattempts": "maxHandshakeAttempts",
+}
+
+// amneziaWGOutboundFromConf keeps only known keys, so wg-quick hooks (PostUp...) never survive.
+func amneziaWGOutboundFromConf(conf, fallbackTag string) (*ParseResult, error) {
+	settings := map[string]any{"randomTrailers": false, "disableCookies": false}
+	peer := map[string]any{"allowedIPs": []string{"0.0.0.0/0", "::/0"}}
+	tag := ""
+	for line := range strings.SplitSeq(conf, "\n") {
+		line = strings.TrimSpace(line)
+		if rest, ok := strings.CutPrefix(line, "#"); ok {
+			if tag == "" {
+				tag = strings.TrimSpace(rest)
+			}
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		key, v := strings.ToLower(strings.TrimSpace(k)), strings.TrimSpace(v)
+		if f, ok := amneziaWGConfInts[key]; ok {
+			if n, err := strconv.Atoi(v); err == nil {
+				settings[f] = n
+			}
+			continue
+		}
+		if f, ok := amneziaWGConfStrings[key]; ok {
+			settings[f] = v
+			continue
+		}
+		switch key {
+		case "privatekey":
+			settings["secretKey"] = v
+		case "address":
+			settings["address"] = splitComma(v)
+		case "dns":
+			if dns := splitComma(v); len(dns) > 0 {
+				settings["dns"] = dns[0]
+			}
+		case "randomtrailers":
+			settings["randomTrailers"] = awgConfBool(v)
+		case "disablecookies":
+			settings["disableCookies"] = awgConfBool(v)
+		case "publickey":
+			peer["publicKey"] = v
+		case "presharedkey":
+			peer["presharedKey"] = v
+		case "allowedips":
+			peer["allowedIPs"] = splitComma(v)
+		case "endpoint":
+			peer["endpoint"] = v
+		case "persistentkeepalive":
+			// The outbound holds one interval; a ranged "20-30" keeps its lower bound so NAT refresh survives.
+			lo, _, _ := strings.Cut(v, "-")
+			if n, err := strconv.Atoi(strings.TrimSpace(lo)); err == nil {
+				peer["keepAlive"] = n
+			}
+		}
+	}
+	if settings["secretKey"] == nil || peer["publicKey"] == nil || peer["endpoint"] == nil {
+		return nil, fmt.Errorf("amneziawg config lacks PrivateKey, PublicKey or Endpoint")
+	}
+	settings["peers"] = []any{peer}
+	if tag == "" {
+		tag = fallbackTag
+	}
+	ob := Outbound{"protocol": "amneziawg", "tag": tag, "settings": settings}
+	// The private key tells apart clients of one server, as in the WireGuard identity.
+	identity := fmt.Sprintf("amneziawg:%s:%s@%s", settings["secretKey"], peer["publicKey"], peer["endpoint"])
+	return &ParseResult{Outbound: ob, Identity: identity}, nil
+}
+
+// awgConfBool reads a .conf boolean as awg-tools' parse_bool does: "on"/"off" in any case, or
+// a decimal number that is on when non-zero. Values parse_bool refuses stay off.
+func awgConfBool(v string) bool {
+	if strings.EqualFold(v, "on") {
+		return true
+	}
+	return v != "" && strings.Trim(v, "0123456789") == "" && strings.Trim(v, "0") != ""
 }
 
 // --- helpers ---

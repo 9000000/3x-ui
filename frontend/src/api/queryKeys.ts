@@ -1,11 +1,13 @@
 export const keys = {
   server: {
     status: () => ['server', 'status'] as const,
+    networkInterfaces: () => ['server', 'networkInterfaces'] as const,
     fail2banStatus: () => ['server', 'fail2banStatus'] as const,
   },
   nodes: {
     root: () => ['nodes'] as const,
     list: () => ['nodes', 'list'] as const,
+    overview: () => ['nodes', 'overview'] as const,
   },
   hosts: {
     root: () => ['hosts'] as const,
@@ -27,23 +29,33 @@ export const keys = {
   inbounds: {
     root: () => ['inbounds'] as const,
     slim: () => ['inbounds', 'slim'] as const,
+    summary: () => ['inbounds', 'summary'] as const,
+    badges: () => ['inbounds', 'badge'] as const,
+    badgeCategory: (id: number, category: string) => ['inbounds', 'badge', id, category] as const,
+    badge: (id: number, category: string, page: number, revision: string) =>
+      ['inbounds', 'badge', id, category, page, revision] as const,
     options: () => ['inbounds', 'options'] as const,
     amneziawgKernelReadiness: () => ['inbounds', 'amneziawgKernelReadiness'] as const,
   },
   clients: {
     root: () => ['clients'] as const,
+    subLinks: (selection: { email: string; id: number }[]) =>
+      ['clients', 'subLinks', selection] as const,
     list: (params: unknown) => ['clients', 'list', params] as const,
     all: () => ['clients', 'all'] as const,
+    userSuggestions: (search: string | null) => ['clients', 'userSuggestions', search] as const,
     onlines: () => ['clients', 'onlines'] as const,
     onlinesByGuid: () => ['clients', 'onlinesByGuid'] as const,
     activeInbounds: () => ['clients', 'activeInbounds'] as const,
     lastOnline: () => ['clients', 'lastOnline'] as const,
     groups: () => ['clients', 'groups'] as const,
+    usageHistory: (email: string) => ['clients', 'usageHistory', email] as const,
   },
   xray: {
     root: () => ['xray'] as const,
     config: () => ['xray', 'config'] as const,
     outboundsTraffic: () => ['xray', 'outboundsTraffic'] as const,
+    openvpnStatus: () => ['xray', 'openvpnStatus'] as const,
     geodata: {
       root: () => ['xray', 'geodata'] as const,
       files: () => ['xray', 'geodata', 'files'] as const,
